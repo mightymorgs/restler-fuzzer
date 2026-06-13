@@ -259,7 +259,7 @@ class HttpSock(object):
         @param req_timeout_sec: The time, in seconds, to wait for request to complete
         @type req_timeout_sec : Int
         @param method_name: The HTTP method name from the request
-        @type method_name : Str 
+        @type method_name : Str
 
         @return: Data received on current socket.
         @rtype : Str
@@ -267,22 +267,24 @@ class HttpSock(object):
         """
         global DELIM
         global TERMINATING_CHUNK_DELIM
-        data = ''
+        # Accumulate the response as BYTES and decode ONCE, after the full message is assembled.
+        # The previous approach decoded the socket stream to str chunk-by-chunk, which (a) aborted
+        # the whole run on a non-UTF-8 (binary) response under the default config, and (b) corrupted
+        # multi-byte characters split across recv() boundaries even with ignore_decoding_failures.
+        # Byte accumulation + a single decode is boundary-safe and never aborts on a server's binary
+        # body. errors policy defaults to "replace" (robust, length-preserving); ignore_decoding_failures
+        # selects "ignore" for backward compatibility.
+        DELIM_B = b"\r\n\r\n"
+        TERMINATING_CHUNK_DELIM_B = b"0\r\n\r\n"
+        raw = bytearray()
 
-        def decode_buf(buf):
-            try:
-                return buf.decode(UTF8)
-            except Exception as ex:
-                if self.ignore_decoding_failures:
-                    RAW_LOGGING(f'Failed to decode data due to {ex}. \
-                        Trying again while ignoring offending bytes.')
-                    return buf.decode(UTF8, "ignore")
-                else:
-                    raise
+        def finish():
+            policy = "ignore" if self.ignore_decoding_failures else "replace"
+            return bytes(raw).decode(UTF8, errors=policy)
 
         # get the data of header (and maybe more)
         bytes_received = 0
-        while DELIM not in data:
+        while DELIM_B not in raw:
             try:
                 self._sock.settimeout(req_timeout_sec)
                 buf = self._sock.recv(2**20)
@@ -291,18 +293,18 @@ class HttpSock(object):
                 raise TransportLayerException(f"Exception: {error!s}")
 
             if len(buf) == 0:
-                return data
+                return finish()
 
-            data += decode_buf(buf)
+            raw += buf
 
         # Handle chunk encoding
         chuncked_encoding = False
-        if 'Transfer-Encoding: chunked\r\n' in data or\
-            'transfer-encoding: chunked\r\n' in data:
+        if b'Transfer-Encoding: chunked\r\n' in raw or\
+            b'transfer-encoding: chunked\r\n' in raw:
             # Handle corner case of single-chunk data transfer. Without this
             # check, the next recv call on _sock will hang until timeout.
-            if data.endswith(TERMINATING_CHUNK_DELIM):
-                return data
+            if raw.endswith(TERMINATING_CHUNK_DELIM_B):
+                return finish()
             chuncked_encoding = True
         if chuncked_encoding:
             while True:
@@ -313,24 +315,23 @@ class HttpSock(object):
                     raise TransportLayerException(f"Exception: {error!s}")
 
                 if len(buf) == 0:
-                    return data
+                    return finish()
 
-                data += decode_buf(buf)
+                raw += buf
 
-                if data.endswith(TERMINATING_CHUNK_DELIM):
-                    return data
+                if raw.endswith(TERMINATING_CHUNK_DELIM_B):
+                    return finish()
 
-        header_len = data.index(DELIM) + len(DELIM)
+        header_len = raw.index(DELIM_B) + len(DELIM_B)
 
-        if data[:12] in ["HTTP/1.1 204", "HTTP/1.1 304"]:
+        if bytes(raw[:12]) in (b"HTTP/1.1 204", b"HTTP/1.1 304"):
             content_len = 0
         elif method_name.upper() == "HEAD":
             content_len = 0
         else:
             try:
-                data_lower = data.lower()
-                content_len = data_lower.split("content-length: ")[1]
-                content_len = int(content_len.split('\r\n')[0])
+                content_len = bytes(raw).lower().split(b"content-length: ")[1]
+                content_len = int(content_len.split(b'\r\n')[0])
             except Exception as error:
                 content_len = 2**20
 
@@ -346,12 +347,12 @@ class HttpSock(object):
                 raise TransportLayerException(f"Exception: {error!s}")
 
             if len(buf) == 0:
-                return data
+                return finish()
 
-            data += decode_buf(buf)
+            raw += buf
             bytes_remain -= len(buf)
 
-        return data
+        return finish()
 
     def _closeSocket(self):
         """ Closes open socket object.
